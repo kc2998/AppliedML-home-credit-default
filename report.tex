@@ -1,0 +1,184 @@
+\documentclass[11pt, letterpaper]{article}
+
+% Layout
+\usepackage[margin=1in]{geometry}
+\usepackage{setspace}
+\setstretch{1.1}
+
+% Fonts and text
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% Figures and tables
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{booktabs}
+\usepackage{caption}
+\DeclareCaptionLabelSeparator{pipe}{ | }
+\captionsetup{font={footnotesize}, labelfont={bf}, labelsep=pipe, skip=4pt}
+\usepackage{float}
+\usepackage[section]{placeins}   % keep floats within their section
+
+% Math
+\usepackage{amsmath}
+
+% Links
+\usepackage[colorlinks=true, linkcolor=black, citecolor=black, urlcolor=blue]{hyperref}
+
+% Section spacing
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{10pt}{4pt}
+
+\raggedbottom  % prevent vertical stretching on short pages
+
+% Tighten float spacing
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE \textbf{HW2: From Trees to Neural Networks}} \\[6pt]
+    {\large Gradient Boosted Decision Trees vs Multi-Layer Perceptrons} \\[6pt]
+    COMS4995 Applied Machine Learning, Spring 2026 \\[4pt]
+    \today
+\end{center}
+
+\noindent\textbf{Code:} \url{https://github.com/kc2998/PLACEHOLDER} (runnable notebook with all dependencies in \texttt{setup\_env.sh})
+
+% ============================================================
+\section{Introduction}
+
+This report compares two modelling paradigms, Gradient Boosted Decision Trees (GBDT) and Multi-Layer Perceptrons (MLP), on a binary classification task using the Home Credit Default Risk dataset from Kaggle. The objective is to predict whether a loan applicant will default (\texttt{TARGET}~=~1) given application, credit, and demographic information.
+
+The dataset contains 307,511 loan applications described by 122 features spanning income, credit amounts, employment history, housing characteristics, and external credit bureau scores. The target is heavily imbalanced: 8.07\% of applicants default versus 91.93\% who repay. A classifier that predicts the majority class for every sample achieves 92\% accuracy while catching zero defaults. For this reason we adopt AUC-PR (average precision) as the primary evaluation metric, supplemented by accuracy, precision, recall, and F1.
+
+GBDT builds an ensemble of shallow decision trees sequentially, with each tree correcting the residual errors of its predecessors. MLP learns through gradient descent over interconnected neuron layers with nonlinear activations. These mechanisms produce distinct strengths in interpretability, preprocessing requirements, and sensitivity to hyperparameters, all of which are examined below.
+
+% ============================================================
+\section{Data Preparation}
+
+\subsection*{Missing Values and Anomalies}
+
+Of the 122 original columns, 67 contain at least one missing value. Columns with more than 60\% missingness were dropped (30 columns, predominantly housing detail variants in \texttt{\_AVG}, \texttt{\_MODE}, and \texttt{\_MEDI} forms). The 60\% threshold was chosen to preserve \texttt{EXT\_SOURCE\_1} (56\% missing), which is the third strongest predictor of default by Pearson correlation ($|r| = 0.155$) despite its sparsity. Remaining missing values were imputed with the column median, fit exclusively on the training set to prevent data leakage.
+
+The \texttt{DAYS\_EMPLOYED} column contained an anomalous placeholder value of 365,243 in 18\% of rows, corresponding to pensioners and unemployed applicants. This value was replaced with NaN for imputation, and a binary indicator \texttt{DAYS\_EMPLOYED\_ANOM} was created to preserve the signal. Four rows with \texttt{CODE\_GENDER\,=\,XNA} were removed as invalid entries.
+
+\subsection*{Feature Engineering}
+
+Five ratio features were constructed from existing measurements to capture relative financial burden rather than raw amounts. \textbf{Credit-to-income ratio} (\texttt{AMT\_CREDIT\,/\,AMT\_INCOME\_TOTAL}) measures leverage relative to earnings. \textbf{Annuity-to-income ratio} (\texttt{AMT\_ANNUITY\,/\,AMT\_INCOME\_TOTAL}) captures monthly payment burden. \textbf{Credit-to-annuity ratio} (\texttt{AMT\_CREDIT\,/\,AMT\_ANNUITY}) approximates loan duration in months. \textbf{Employment-to-age ratio} (\texttt{DAYS\_EMPLOYED\,/\,DAYS\_BIRTH}) serves as a proxy for career stability. \textbf{Income per family member} (\texttt{AMT\_INCOME\_TOTAL\,/\,CNT\_FAM\_MEMBERS}) normalizes household income by family size. These ratios are motivated by the observation that raw dollar amounts are less discriminative than the relationships between them: an applicant earning 500,000 with 1,000,000 in debt occupies a different risk profile than one earning 50,000 with the same debt, even though \texttt{AMT\_CREDIT} is identical in both cases.
+
+\subsection*{Encoding, Splitting, and Scaling}
+
+All 16 categorical columns were label-encoded after filling missing entries with a \texttt{MISSING} category. The dataset was split into train (70\%), validation (15\%), and test (15\%) sets, stratified on TARGET to maintain the 8.07\% default rate across all three splits. The final feature set comprises 109 columns.
+
+For the MLP, all features were standardized to zero mean and unit variance using \texttt{StandardScaler}, fit on the training set only. Standardization is necessary for neural networks because gradient descent updates are sensitive to feature scale: features spanning wide ranges (e.g.\ \texttt{AMT\_CREDIT} from 45,000 to 4,050,000) dominate the gradient signal and slow convergence. Activation functions such as sigmoid and tanh saturate for large inputs, further impeding learning. Tree-based models are invariant to monotonic feature transformations because each split depends only on rank order, making scaling unnecessary.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{fig1_eda_overview.png}
+    \caption{Data overview. \textbf{a},~TARGET class distribution showing severe imbalance (92\% non-default vs 8\% default). \textbf{b},~Top-20 columns by missing value percentage before imputation. \textbf{c},~Pearson correlation heatmap for the 10 features most correlated with TARGET. \textbf{d},~Distribution of the engineered credit-to-income ratio, separated by TARGET class. Defaulting applicants tend toward higher leverage.}
+    \label{fig:eda}
+\end{figure}
+
+% ============================================================
+\section{GBDT: XGBoost Results}
+
+An \texttt{XGBClassifier} was trained with \texttt{scale\_pos\_weight} set to the class ratio (11.39) to upweight the minority class in the loss function. Early stopping monitored validation log-loss, halting training if no improvement occurred within 50 rounds.
+
+\subsection*{Learning Rate Comparison}
+
+Three learning rates were evaluated: 0.01, 0.1, and 0.3. At $\text{lr} = 0.01$ the model achieved the best validation AUC-PR (0.254) but required the full 3,000 rounds without triggering early stopping, indicating that further iterations could yield marginal gains. At $\text{lr} = 0.3$ the model converged rapidly but overfitted, reaching its best iteration at round 1,130 with the lowest AUC-PR of 0.185. The intermediate rate of 0.1 balanced convergence speed against generalization (Figure~\ref{fig:gbdt}c).
+
+\subsection*{Hyperparameter Tuning}
+
+\texttt{RandomizedSearchCV} (20 iterations, 3-fold CV, AUC-PR scoring) explored six parameters: \texttt{learning\_rate}, \texttt{n\_estimators}, \texttt{max\_depth}, \texttt{subsample}, \texttt{reg\_alpha}, and \texttt{reg\_lambda}. The search selected \texttt{max\_depth\,=\,3}, \texttt{reg\_alpha\,=\,10.0}, \texttt{reg\_lambda\,=\,1.0}, \texttt{subsample\,=\,0.8}, and \texttt{learning\_rate\,=\,0.1} with a CV AUC-PR of 0.247. The shallow tree depth and strong L1 regularization represent a substantial departure from the baseline (\texttt{max\_depth\,=\,6}, no regularization), which showed a widening train-validation gap indicative of overfitting (Figure~\ref{fig:gbdt}d).
+
+Feature importance from the tuned model (Figure~\ref{fig:gbdt}b) reveals that external credit bureau scores (\texttt{EXT\_SOURCE\_2}, \texttt{EXT\_SOURCE\_3}, \texttt{EXT\_SOURCE\_1}) dominate the ranking, followed by days-based features and the engineered ratios. This aligns with domain intuition: external credit assessments aggregate a borrower's full repayment history and carry stronger signal than any single application-level feature.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{fig2_gbdt_training_dynamics.png}
+    \caption{XGBoost training dynamics. \textbf{a},~Training versus validation log-loss for the tuned model. \textbf{b},~Top-15 features by importance (gain). \textbf{c},~Validation loss curves for three learning rates. \textbf{d},~Overfitting gap (validation loss minus training loss) for the unregularized baseline versus the tuned model.}
+    \label{fig:gbdt}
+\end{figure}
+
+% ============================================================
+\section{MLP Results}
+
+An \texttt{MLPClassifier} was trained on standardized features with \texttt{early\_stopping\,=\,True} and a patience of 20 epochs (\texttt{n\_iter\_no\_change\,=\,20}). Because \texttt{MLPClassifier} provides no \texttt{class\_weight} parameter, the minority class was oversampled to 50/50 balance using \texttt{RandomOverSampler} before training. Without oversampling the network learned to predict the majority class almost exclusively (F1 $< 0.02$).
+
+\subsection*{Architecture and Activation Comparison}
+
+Three architectures were compared: (64,), (128,\,64), and (256,\,128,\,64). The simplest single-layer network achieved the best validation F1 (0.239) and AUC-PR (0.184). Deeper networks performed progressively worse (Figure~\ref{fig:mlp}b), likely because larger architectures memorize the duplicated minority samples introduced by oversampling rather than learning generalizable decision boundaries. ReLU outperformed tanh in both convergence speed and final validation metrics (Figure~\ref{fig:mlp}c), consistent with its advantage of avoiding vanishing gradients.
+
+\subsection*{Hyperparameter Sensitivity}
+
+Learning rate proved to be the most critical parameter. At $\text{lr} = 0.01$ the model achieved the best validation F1 (0.221) and AUC-PR (0.151). At $\text{lr} = 0.1$ the network diverged entirely, producing an AUC-PR of 0.081 (equivalent to the base rate), with early stopping triggering after only 22 epochs (Figure~\ref{fig:mlp}d). The final model used an architecture of (64,), ReLU activation, $\text{lr} = 0.01$, and L2 regularization $\alpha = 0.001$, selected on the basis of the individual experiments in Sections 4a through 4c.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{fig3_mlp_training_dynamics.png}
+    \caption{MLP training dynamics. \textbf{a},~Training loss curve for the best model showing smooth convergence. \textbf{b},~Validation F1 and AUC-PR for three network architectures; the simplest network performs best. \textbf{c},~ReLU versus tanh convergence. \textbf{d},~Loss curves for three learning rates; $\text{lr} = 0.1$ diverges rapidly.}
+    \label{fig:mlp}
+\end{figure}
+
+% ============================================================
+\section{GBDT vs MLP Comparison}
+
+Both models were evaluated on the identical held-out test set (46,127 samples, 15\% of data). Table~\ref{tab:comparison} summarizes the results.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Test set performance. Best value per metric is bolded. Both models use the same 70/15/15 stratified split. XGBoost was tuned via RandomizedSearchCV; the MLP architecture was selected from individual experiments (Sections 4a--4c).}
+\label{tab:comparison}
+\begin{tabular}{lccccc}
+\toprule
+Model & Accuracy & Precision & Recall & F1 & AUC-PR \\
+\midrule
+XGBoost & \textbf{0.732} & \textbf{0.180} & 0.653 & \textbf{0.283} & \textbf{0.255} \\
+MLP     & 0.676 & 0.152 & \textbf{0.658} & 0.247 & 0.190 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+XGBoost outperforms the MLP on four of five metrics. The exception is recall, where the two models are effectively tied (65.3\% versus 65.8\%). AUC-PR, the most informative metric for this imbalanced setting, favours XGBoost by a margin of 34\% (0.255 versus 0.190). Training times were comparable at 20.3\,s (XGBoost) and 24.3\,s (MLP), though the XGBoost model used 3,000 boosting rounds while the MLP trained a single 64-unit hidden layer for approximately 139 epochs.
+
+Both models sacrifice raw accuracy to achieve meaningful recall on the minority class. A naive majority-class predictor would achieve 92\% accuracy but 0\% recall. The observed accuracy of 73\% (XGBoost) and 68\% (MLP) reflects the cost of catching roughly two-thirds of actual defaults. Precision remains low for both models (18\% and 15\%), meaning that most flagged applicants are false positives. In a deployed lending system, the classification threshold would be tuned to the business cost of false positives relative to missed defaults.
+
+% ============================================================
+\section{Discussion}
+
+The results confirm the widely observed advantage of gradient-boosted trees over basic neural networks on structured tabular data. Several factors contribute to this gap.
+
+First, XGBoost offers multiple complementary regularization mechanisms: shallow tree depth, learning rate shrinkage, column and row subsampling, and L1/L2 penalties on leaf weights. Together these provide fine-grained control over the bias-variance tradeoff. The MLP, by contrast, relies on L2 weight decay and early stopping, with no built-in mechanism for class imbalance. The need for external oversampling introduced its own complication: duplicated minority samples allowed deeper networks to memorize training data, which is why the simplest architecture (64 units) outperformed larger ones.
+
+Second, interpretability differs qualitatively. XGBoost provides feature importance scores directly (Figure~\ref{fig:gbdt}b), revealing that external credit bureau scores carry the strongest signal. In a lending context, where regulators require explanations for credit decisions, this transparency is valuable. The MLP offers no comparable built-in explanation; post-hoc methods such as SHAP can be applied but add computational cost and introduce questions about faithfulness to the model's true decision process.
+
+Third, the two model families differ in their handling of heterogeneous input. XGBoost natively learns optimal split directions for missing values and captures both ordinal and categorical structure through threshold comparisons. The MLP requires complete numeric input with standardized scale, imposing a heavier preprocessing burden and increasing the surface area for subtle data leakage.
+
+Finally, the MLP proved far more sensitive to hyperparameter choices. A learning rate of 0.1 caused complete divergence (AUC-PR equal to the 8\% base rate), whereas XGBoost produced competitive results across learning rates spanning an order of magnitude. This fragility reinforces that tree-based ensembles offer a more favourable effort-to-performance ratio for practitioners working with structured data.
+
+Several limitations should be noted. Only the main application table was used; incorporating bureau, installment, and credit card history tables could improve both models. The \texttt{MLPClassifier} from scikit-learn lacks batch normalization, dropout, and learning rate scheduling, which are standard in modern neural network practice (PyTorch, TensorFlow). Label encoding of high-cardinality categoricals (e.g.\ \texttt{ORGANIZATION\_TYPE} with 58 levels) may not be optimal for the MLP, where entity embeddings could better capture categorical structure.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{fig5_supplementary_analysis.png}
+    \caption{Confusion matrices on the held-out test set. \textbf{a},~XGBoost. \textbf{b},~MLP. Both models achieve similar recall on the default class but XGBoost produces fewer false positives.}
+    \label{fig:supp}
+\end{figure}
+
+% ============================================================
+\section{AI Tool Usage Disclosure}
+
+Claude Code (Anthropic, Claude Opus 4.6) was used as the AI programming assistant for this project. The tool contributed to environment setup scripting, notebook scaffolding (imports, boilerplate, pipeline structure), code generation for model training loops and hyperparameter search configurations, debugging of data preprocessing edge cases, and LaTeX report formatting.
+
+All analytical decisions, including dataset selection, preprocessing strategy, feature engineering design, hyperparameter search ranges, model comparison framework, result interpretation, and written analysis, reflect original work. All generated code was reviewed and executed interactively, with iterative refinements directed by observed results.
+
+\bigskip
+\noindent\textbf{Code availability.} The complete notebook and report source are available at \url{https://github.com/kc2998/PLACEHOLDER}.
+
+\end{document}
